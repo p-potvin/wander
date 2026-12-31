@@ -14,7 +14,10 @@ namespace Wander.Network.Share
         private const long KeepFree = 1L << 30;
 
         private readonly string _inbox = Path.GetFullPath(options.Value.Inbox);
-        private readonly SemaphoreSlim _something = new(0, 1);
+
+        // Two lanes: a text must not wait behind a film
+        private readonly SemaphoreSlim _small = new(0, 1), _big = new(0, 1);
+        private readonly SemaphoreSlim _noting = new(1, 1);
 
         public TimeSpan LookAgain { get; init; } = TimeSpan.FromSeconds(30);
 
@@ -25,7 +28,7 @@ namespace Wander.Network.Share
         {
             var folder = Directory.CreateDirectory(Working);
             if (OperatingSystem.IsWindows()) folder.Attributes |= FileAttributes.Hidden;
-            await Task.WhenAll(ListenAsync(stop), PickUpAsync(stop));
+            await Task.WhenAll(ListenAsync(stop), PickUpAsync(_small, o => !IsBig(o), stop), PickUpAsync(_big, IsBig, stop));
         }
 
         private async Task ListenAsync(CancellationToken stop)
@@ -38,7 +41,7 @@ namespace Wander.Network.Share
                     await foreach (var offer in hub.EventsAsync(stop))
                     {
                         if (offer == null) { log.LogInformation("[Share] connected to the hub"); wasThere = true; }
-                        if (offer == null || offer.State == OfferState.Waiting) Wake();
+                        if (offer is null or { IsOpen: true }) Wake();
                     }
                 }
                 catch (Exception e) when (!stop.IsCancellationRequested)
@@ -54,37 +57,46 @@ namespace Wander.Network.Share
 
         private void Wake()
         {
-            try { _something.Release(); }
-            catch (SemaphoreFullException) { }   // already going to look
+            foreach (var lane in new[] { _small, _big })
+            {
+                try { lane.Release(); }
+                catch (SemaphoreFullException) { }   // already going to look
+            }
         }
 
-        private async Task PickUpAsync(CancellationToken stop)
+        private static bool IsBig(Offer offer) => offer is { Kind: OfferKind.File, Size: > 16 * 1024 * 1024 };
+
+        private async Task PickUpAsync(SemaphoreSlim something, Func<Offer, bool> mine, CancellationToken stop)
         {
             try
             {
                 while (true)
                 {
-                    await _something.WaitAsync(stop);
-                    while (!await RoundAsync(stop)) await Task.Delay(LookAgain, stop);
+                    await something.WaitAsync(stop);
+                    while (!await RoundAsync(mine, stop)) await something.WaitAsync(LookAgain, stop);   // or sooner, for something new
                 }
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         }
 
         /// <summary>Takes everything that waits for this machine. False when something is left to try again.</summary>
-        public async Task<bool> RoundAsync(CancellationToken stop)
+        public Task<bool> RoundAsync(CancellationToken stop) => RoundAsync(_ => true, stop);
+
+        private async Task<bool> RoundAsync(Func<Offer, bool> mine, CancellationToken stop)
         {
             var clean = true;
             try
             {
                 var me = await hub.MeAsync(stop);
-                foreach (var offer in (await hub.OffersAsync(stop)).Where(o => o.To == me && o.State == OfferState.Waiting && !o.NeedsYes))
+                foreach (var offer in (await hub.OffersAsync(stop)).Where(o => o.To == me && !o.NeedsYes && mine(o)
+                    && (o.State == OfferState.Waiting || o.State == OfferState.Uploading && IsBig(o))))
                 {
                     try
                     {
                         await TakeAsync(offer, stop);
                     }
                     catch (ShareException e) when (e.Status is 404 or 410) { }   // withdrawn meanwhile
+                    catch (ShareException e) when (e.Code == "not-ready") { }    // its sender stopped halfway: the hub says when it is complete
                     catch (Exception e) when (!stop.IsCancellationRequested)
                     {
                         clean = false;
@@ -99,10 +111,17 @@ namespace Wander.Network.Share
             return clean;
         }
 
+        private async Task<bool> WasTakenAsync(string id)
+        {
+            await _noting.WaitAsync(CancellationToken.None);
+            try { return File.Exists(TakenList) && File.ReadLines(TakenList).Contains(id); }
+            finally { _noting.Release(); }
+        }
+
         private async Task TakeAsync(Offer offer, CancellationToken stop)
         {
             // Taken before, but the hub was not told: a cut between the two must not make a second copy
-            if (File.Exists(TakenList) && File.ReadLines(TakenList).Contains(offer.Id))
+            if (await WasTakenAsync(offer.Id))
             {
                 await hub.DoneAsync(offer.Id, stop);
                 return;
@@ -133,7 +152,9 @@ namespace Wander.Network.Share
             // "Came from another computer": Windows checks programs with this mark before running them. It moves with the file.
             if (OperatingSystem.IsWindows()) await File.WriteAllTextAsync(part + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n", stop);
             var target = SafeName.MoveInto(part, _inbox, name);
-            await File.AppendAllTextAsync(TakenList, offer.Id + "\n", CancellationToken.None);
+            await _noting.WaitAsync(CancellationToken.None);
+            try { await File.AppendAllTextAsync(TakenList, offer.Id + "\n", CancellationToken.None); }
+            finally { _noting.Release(); }
             activity.Add("share", $"{Path.GetFileName(target)} from {offer.From}");
             await hub.DoneAsync(offer.Id, stop);
             log.LogInformation("[Share] {Id} taken: {Kind}, {Size} bytes, from {From}", offer.Id, offer.Kind, offer.Size, offer.From);

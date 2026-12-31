@@ -13,6 +13,9 @@ lose data — while staying lenient, because small teams communicate.
 tailnet users deliberately left. Nobody occupies "zero-config team sync on the
 network you already own."
 
+**Since Thu, 31 Dec 2026** Wander is also how anything is sent between our devices and apps (**Share**): see
+[docs/PLAN-20261231-SHARE.md](docs/PLAN-20261231-SHARE.md). Folder sync and what is planned for it below stay as they are.
+
 ---
 
 ## Signed-off product decisions (interview, 2026-07-15)

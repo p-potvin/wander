@@ -26,6 +26,10 @@ namespace Wander.Core.Share
             public readonly SemaphoreSlim Writing = new(1, 1);
             public IncrementalHash? Hash;
             public long Hashed;
+
+            /// <summary>How much is written and may be read, and when that last grew.</summary>
+            public long Ready;
+            public DateTime GrewAt;
         }
 
         private readonly ShareOptions _options;
@@ -105,7 +109,7 @@ namespace Wander.Core.Share
                     using (File.Create(ContentPath(offer.Id))) { }
                     if (offer.Size == 0) offer = offer with { State = OfferState.Waiting, Sha256 = Hex(SHA256.HashData(ReadOnlySpan<byte>.Empty)) };
                 }
-                _entries[offer.Id] = new Entry { Offer = offer };
+                _entries[offer.Id] = new Entry { Offer = offer, GrewAt = now };
                 Save(offer);
             }
             Changed?.Invoke(offer);
@@ -141,12 +145,16 @@ namespace Wander.Core.Share
                 var offer = Open(id).Offer;   // it may have ended while the piece was on its way
                 if (offer.Kind != OfferKind.File || offer.State != OfferState.Uploading)
                     throw new ShareException(409, "complete", "This item takes no more content.") { Offset = Length(id) };
+                var goesOn = !IsArriving(id);
 
                 await using (var file = new FileStream(ContentPath(id), FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 0, FileOptions.Asynchronous))
                 {
                     if (file.Length != offset)
                         throw new ShareException(409, "offset", "The piece does not start where the last one ended.") { Offset = file.Length };
                     await HashUpToAsync(entry, file, offset, ct);
+                    Volatile.Write(ref entry.Ready, offset);
+                    entry.GrewAt = _now();
+                    if (goesOn) Changed?.Invoke(offer);   // after a pause the receiver has stopped looking
                     await CopyAsync(entry, file, piece, offer.Size, ct);
                     if (file.Length < offer.Size) return offer;
                     file.Flush(flushToDisk: true);
@@ -169,7 +177,47 @@ namespace Wander.Core.Share
         }
 
         public FileStream OpenContent(string id) =>
-            new(ContentPath(id), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 128 * 1024, FileOptions.Asynchronous);
+            new(ContentPath(id), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 128 * 1024, FileOptions.Asynchronous);
+
+        /// <summary>A file that is still arriving, and has grown lately, can be passed on meanwhile.</summary>
+        public bool IsArriving(string id)
+        {
+            lock (_lock)
+                return _entries.TryGetValue(id, out var e) && e.Offer.State == OfferState.Uploading && _now() - e.GrewAt < TimeSpan.FromSeconds(10);
+        }
+
+        /// <summary>
+        /// Copies a file from <paramref name="offset"/> on while it arrives, to its last byte. The receiver checks the whole once the
+        /// hub has: until then nothing says that these bytes are what was sent. Throws when the item ends before that.
+        /// </summary>
+        public async Task FollowAsync(string id, long offset, Stream to, CancellationToken ct)
+        {
+            var entry = Open(id);
+            await using var file = OpenContent(id);
+            file.Position = offset;
+            var buffer = ArrayPool<byte>.Shared.Rent(256 * 1024);
+            try
+            {
+                while (file.Position < entry.Offer.Size)
+                {
+                    var ready = entry.Offer.State == OfferState.Waiting ? entry.Offer.Size : Volatile.Read(ref entry.Ready);
+                    var some = (int)Math.Min(buffer.Length, ready - file.Position);
+                    if (some <= 0)
+                    {
+                        Open(id);   // cancelled or refused meanwhile: this throws
+                        await Task.Delay(20, ct);
+                        continue;
+                    }
+                    var read = await file.ReadAsync(buffer.AsMemory(0, some), ct);
+                    if (read == 0) throw new IOException("The content is shorter than it was.");
+                    await to.WriteAsync(buffer.AsMemory(0, read), ct);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
 
         /// <summary>The receiver said yes to an offer that asks.</summary>
         public Offer Accept(string id)
@@ -219,6 +267,8 @@ namespace Wander.Core.Share
                     await file.WriteAsync(buffer.AsMemory(0, read), CancellationToken.None);
                     entry.Hash!.AppendData(buffer, 0, read);
                     entry.Hashed += read;
+                    entry.GrewAt = _now();
+                    Volatile.Write(ref entry.Ready, file.Position);
                     if (!entry.Offer.IsOpen) throw new ShareException(410, "ended", "This item was cancelled or refused.");
                 }
             }

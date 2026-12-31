@@ -75,12 +75,17 @@ namespace Wander.Network.Share
                 return Results.Json(after, ShareJson.Options);
             });
 
-            share.MapGet("/offers/{id}/content", (HttpContext http, string id, OfferStore store) =>
+            share.MapGet("/offers/{id}/content", async (HttpContext http, string id, bool? follow, OfferStore store) =>
             {
                 var offer = SentTo(http, store, id);
                 if (offer.Kind != OfferKind.File) throw new ShareException(404, "no-content", "This item has no file.");
-                if (offer.State != OfferState.Waiting) throw new ShareException(409, "not-ready", $"This item is {offer.State}.");
                 if (offer.NeedsYes) throw new ShareException(409, "needs-yes", "This item waits for a yes first.");
+                if (follow == true && store.IsArriving(offer.Id))
+                {
+                    await FollowAsync(http, store, offer);
+                    return Results.Empty;
+                }
+                if (offer.State != OfferState.Waiting) throw new ShareException(409, "not-ready", $"This item is {offer.State}.");
                 http.Response.Headers.XContentTypeOptions = "nosniff";
                 // Always a download, whatever the sender says it is: never a page shown under this address
                 return Results.File(store.OpenContent(offer.Id), "application/octet-stream", offer.Name, enableRangeProcessing: true);
@@ -135,6 +140,29 @@ namespace Wander.Network.Share
                     events.Leave(channel);
                 }
             });
+        }
+
+        /// <summary>Passes a file on while it arrives. What the receiver has already is skipped, as with any range.</summary>
+        private static async Task FollowAsync(HttpContext http, OfferStore store, Offer offer)
+        {
+            var ranges = http.Request.GetTypedHeaders().Range?.Ranges;
+            var from = ranges is { Count: 1 } ? ranges.First().From ?? 0 : 0;
+            if (from > offer.Size) throw new ShareException(416, "range", "The file is not that long.");
+            http.Response.StatusCode = from > 0 ? StatusCodes.Status206PartialContent : StatusCodes.Status200OK;
+            if (from > 0) http.Response.Headers.ContentRange = $"bytes {from}-{offer.Size - 1}/{offer.Size}";
+            http.Response.ContentType = "application/octet-stream";
+            http.Response.ContentLength = offer.Size - from;
+            http.Response.Headers.XContentTypeOptions = "nosniff";
+            http.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+            await http.Response.StartAsync(http.RequestAborted);
+            try
+            {
+                await store.FollowAsync(offer.Id, from, http.Response.Body, http.RequestAborted);
+            }
+            catch (Exception e) when (e is ShareException or IOException)
+            {
+                http.Abort();   // the headers are out: a connection cut short is how the receiver learns that no more comes
+            }
         }
 
         public static string AcceptOf(ShareOptions options, string device) =>

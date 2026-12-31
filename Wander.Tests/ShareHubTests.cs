@@ -45,17 +45,19 @@ namespace Wander.Tests
         private sealed class As(string? address) : DelegatingHandler(new SocketsHttpHandler { UseProxy = false })
         {
             public Func<HttpRequestMessage, long?>? CutAfter;
+            public Func<HttpRequestMessage, Task>? Before;
             public int Cuts;
 
-            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             {
+                if (Before != null) await Before(request);
                 if (address != null) request.Headers.TryAddWithoutValidation("X-Forwarded-For", address);
                 if (request.Content != null && CutAfter?.Invoke(request) is { } bytes)
                 {
                     Cuts++;
                     request.Content = new Cut(request.Content, bytes);
                 }
-                return base.SendAsync(request, ct);
+                return await base.SendAsync(request, ct);
             }
 
             private sealed class Cut(HttpContent whole, long after) : HttpContent
@@ -206,6 +208,54 @@ namespace Wander.Tests
             Assert.False(File.Exists(part));
             await laptop.DownloadAsync(sent, part, default);
             Assert.Equal(content, File.ReadAllBytes(part));
+        }
+
+        /// <summary>Lets a file up to a point, and the rest only once told.</summary>
+        private As HeldAt(long bytes, Task go)
+        {
+            var seen = 0L;
+            return new As(null) { Before = async r => { if (r.Method == HttpMethod.Patch) { if (seen >= bytes) await go; seen += r.Content!.Headers.ContentLength!.Value; } } };
+        }
+
+        [Fact]
+        public async Task AFileIsPassedOnWhileItArrivesAndATextDoesNotWaitBehindIt()
+        {
+            var go = new TaskCompletionSource();
+            using var pc = Client(null, HeldAt(20_000_000, go.Task));
+            using var other = Client(null);
+            var receiver = Receiver(Laptop);
+            await receiver.StartAsync(default);
+            var sending = pc.SendFileAsync(AFile(60_000_000, out var content), "laptop");
+            long Half() => Directory.GetFiles(Path.Combine(_inbox.Path, ".wander"), "*.part").Sum(f => new FileInfo(f).Length);
+            await Until(() => Half() >= 20_000_000, "the first half at the receiver");
+            Assert.False(sending.IsCompleted);
+            Assert.Empty(Inbox());
+            await other.OfferAsync(new("text", "laptop", null, null, null, "meanwhile"));
+            await Until(() => Inbox().Length == 1, "the text, before the film");
+            go.SetResult();
+            await sending;
+            await Until(() => Inbox().Contains("film.mkv"), "the whole film");
+            Assert.Equal(content, File.ReadAllBytes(Path.Combine(_inbox.Path, "film.mkv")));
+            await receiver.StopAsync(default);
+        }
+
+        [Fact]
+        public async Task AFileCancelledWhileItIsPassedOnNeverReachesTheInbox()
+        {
+            var go = new TaskCompletionSource();
+            using var pc = Client(null, HeldAt(20_000_000, go.Task));
+            using var other = Client(null);
+            using var laptop = Client(Laptop);
+            var sending = pc.SendFileAsync(AFile(60_000_000, out _), "laptop");
+            await Until(() => Directory.GetFiles(_store.Path, "*.part").Sum(f => new FileInfo(f).Length) >= 20_000_000, "half of it at the hub");
+            var offer = (await laptop.OffersAsync()).Single();
+            var fetching = laptop.DownloadAsync(offer, Path.Combine(_files.Path, "x.part"), default);
+            await Task.Delay(200);
+            await other.EndAsync(offer.Id);
+            await Assert.ThrowsAnyAsync<Exception>(() => fetching);
+            go.SetResult();
+            Assert.Equal("ended", (await Assert.ThrowsAsync<ShareException>(() => sending)).Code);
+            await Until(() => Directory.GetFiles(_store.Path, "*.part").Length == 0, "the hub letting go of it");
         }
 
         [Fact]

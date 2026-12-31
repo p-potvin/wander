@@ -151,7 +151,10 @@ namespace Wander.Network.Share
             }
         }
 
-        /// <summary>Fetches a file into <paramref name="part"/>, going on from what is there, and checks it. One try.</summary>
+        /// <summary>
+        /// Fetches a file into <paramref name="part"/>, going on from what is there, and checks it. One try. A file that is still on
+        /// its way to the hub is fetched as it arrives there.
+        /// </summary>
         public async Task DownloadAsync(Offer offer, string part, CancellationToken ct)
         {
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -166,7 +169,7 @@ namespace Wander.Network.Share
                 {
                     using var moving = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     moving.CancelAfter(Stalled);
-                    using var request = new HttpRequestMessage(HttpMethod.Get, $"offers/{offer.Id}/content");
+                    using var request = new HttpRequestMessage(HttpMethod.Get, $"offers/{offer.Id}/content?follow=true");
                     if (file.Length > 0) request.Headers.Range = new RangeHeaderValue(file.Length, null);
                     using var answer = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, moving.Token);
                     await ThrowIfRefusedAsync(answer, ct);
@@ -183,6 +186,14 @@ namespace Wander.Network.Share
                 }
                 file.Flush(flushToDisk: true);
             }
+            for (var tries = 0; offer.State == OfferState.Uploading; tries++)
+            {
+                // The last byte is here before the hub has checked the whole
+                if (tries > 0) await Task.Delay(50, ct);
+                offer = await GetAsync<Offer>($"offers/{offer.Id}", ct);
+                if (tries == 400) throw new IOException("The hub has not finished with the file.");
+            }
+            if (offer.State != OfferState.Waiting) throw new ShareException(410, "ended", $"This item is {offer.State}.");
             if (Convert.ToHexString(hash.GetHashAndReset()).Equals(offer.Sha256, StringComparison.OrdinalIgnoreCase)) return;
             File.Delete(part);
             throw new IOException("What arrived is not what was sent; it is fetched again.");

@@ -1,6 +1,6 @@
 # Share: send anything between our devices and apps
 
-Thu, 31 Dec 2026 04:25. Status: **plan, nothing built yet.**
+Thu, 31 Dec 2026. Status: **step 1 is built and tried between two machines; steps 2 to 7 are not.** How to use it: [SHARE.md](SHARE.md).
 
 Wander keeps folders the same on several machines. Share is a second feature beside it: send one thing, now, to one
 device or one app. It uses what Wander already has (finding devices through Tailscale, knowing who is calling) and does
@@ -14,7 +14,9 @@ not change the sync engine.
 | iPhone and iPad | A web page first, a real iOS app later |
 | Accepting | Automatic, like Tailscale's own file sending |
 | Receiver off or closed | The item waits on the main PC, which runs Wander |
-| Sending to a web app | Wanted, not sure yet: see "Open questions" |
+| Sending to a web app | Our own apps (step 5). The worry was that an item dies unseen in a browser: see "Safety" |
+| Waiting items | A data drive, 10 GB a file at most, 50 GB in all. Films are sent as a link, not as a file |
+| Name | Wander: it grows around Share, folder sync and team work stay as they are |
 
 ## How it works
 
@@ -37,10 +39,10 @@ Links, text and "Continue here" fit in the offer itself: steps 3 and 5 are skipp
 | `kind` | `file`, `text`, `link`, `continue`, `app` |
 | `from` | The sending device. Always worked out by Wander, never taken from the request |
 | `to` | A device, or an app on a device |
-| `name`, `size`, `type`, `sha256` | For files. The hash is optional when sending (a phone may be slow to work it out); Wander always computes its own |
+| `name`, `size`, `type`, `sha256` | For files. Wander always works the hash out itself; the sender's comes with the last piece (`Repr-Digest`) and must match. It is optional: a phone may be slow at it |
 | `data` | For the small kinds: the text, the link, or what to play and from which second |
 | `expiresAt` | 7 days for files, text and links; 2 minutes for `continue` |
-| `state` | `offered`, `uploading`, `waiting`, `delivered`, `refused`, `expired`, `failed` |
+| `state` | `uploading`, `waiting`, `delivered`, `refused`, `cancelled`, `expired`, `failed` |
 
 ### Routes (`/share/v1`)
 
@@ -51,7 +53,8 @@ Links, text and "Continue here" fit in the offer itself: steps 3 and 5 are skipp
 | `POST /offers` | Makes an offer |
 | `HEAD /offers/:id/content` | How much has arrived (`Upload-Offset`) |
 | `PATCH /offers/:id/content` | The next piece, from that offset |
-| `GET /offers/:id/content` | The content, with byte ranges so a download can resume |
+| `GET /offers/:id/content` | The content, with byte ranges so a download can resume. `?follow=true`: also while it is still arriving |
+| `POST /offers/:id/accept` | The receiver's yes, when it is set to ask |
 | `POST /offers/:id/done` | The receiver has it: Wander's copy goes |
 | `DELETE /offers/:id` | Cancelled by the sender, or refused by the receiver |
 | `GET /offers` | What is waiting for the calling device, and what it sent |
@@ -71,10 +74,13 @@ Links, text and "Continue here" fit in the offer itself: steps 3 and 5 are skipp
   request comes from this machine, where the front door runs; otherwise any device could pretend to be another.
 - **By device name, not by account.** All personal devices are on one Tailscale account, so the account does not say whose
   phone it is. The device name does. This is the rule the music server uses.
+- **One connection a transfer.** Several at once were tried and are much slower here (see step 1).
 - **Upload pieces** follow the names of the coming standard (Resumable Uploads for HTTP, still a draft in November 2026),
-  kept to the part we need. Pieces of 8 MB.
-- **New code only**: `Wander.Core/Share` (offers, rules, storage) and `Wander.Network/Share` (routes, page). A setting turns sync
-  off, so a machine can run Share alone.
+  kept to the part we need. Pieces of 16 MB.
+- **New code only**: `Wander.Core/Share` (offers, storage, names) and `Wander.Network/Share` (routes, receiver, commands).
+  `Wander.Network share` runs Share alone, without sync.
+- **Other web sites** cannot use a browser of the tailnet to send things here: every change needs a header a page of another site
+  cannot add, and requests under a name that is not ours are refused.
 
 ## Safety, since accepting is automatic
 
@@ -89,19 +95,37 @@ Automatic means the item **arrives**. It never means that something is opened or
 - Each device can be set to `automatic`, `ask` or `never`.
 - An app decides for itself what it takes, and from whom. It gets the sender's device name with every item.
 - One limit for a file and one for everything waiting; uploads stop when the drive gets low.
+- **Nothing gets lost in a browser.** An item leaves the hub only when the receiver says it has all of it. The web page must
+  not say so by itself: a download that Safari dropped would be gone. There the person says so, or it stays until it expires.
 - Only the sender and the receiver see an offer. Logs hold ids, sizes and states, never names, text or links.
 
 ## Steps
 
 Each one is usable by itself, and each ends with a check before the next starts.
 
-### 1. The receiver, between two PCs
-Offers, upload with resume, waiting items, inbox, rules, and a small command: `wander send <file> --to <device>`.
-Also the first run of Wander between two real machines, which the roadmap still has open.
-- **Done when** a 5 GB file survives pulling the network cable halfway and arrives with the same hash; an item sent to a machine
-  that is off arrives when it comes back; a server is refused; two files with one name are both kept.
-- **Measure** speed and time to the first byte against Tailscale's file sending and sftp. If Share is clearly slower, find out
-  why before going on.
+### 1. The receiver, between two PCs: built (Thu, 31 Dec 2026)
+Offers, upload with resume, waiting items, inbox, rules, and commands: `send`, `devices`, `waiting`, `accept`, `refuse`.
+
+Tried for real, main PC to a laptop on Wi-Fi:
+- A 5 GB file: the sender was killed at 1.39 GB and went on from there; on the way to the laptop the connection went silent
+  for 30 seconds at 1.5 GB, and the laptop went on from there. Same hash at both ends. The silence came from a small relay
+  between the two; **a real cable was not pulled yet**.
+- A text, a link and two files of one name, sent while the laptop was not receiving, all arrived; the second file as `(2)`.
+- A server cannot reach the hub at all: the tailnet already keeps servers away from the main PC. So servers cannot receive
+  either, until that is opened for this port. The rule in the hub was tested with a made-up tailnet only.
+
+| Main PC to laptop | 100 MB | 1 kB |
+| --- | --- | --- |
+| Share | 20 to 24 MB/s | 0.18 s, nearly all of it starting the program; a text from a running one took 0.05 s |
+| Tailscale's file sending | 28 to 38 MB/s | 0.03 s |
+| SFTP (scp) | 10 to 13 MB/s | 0.6 s |
+
+Why Share is slower than Tailscale's: a bare web server reached the same 22 MB/s on this path, so it is what one Windows
+connection gets through Tailscale over Wi-Fi, not our code. Tailscale's file sending probably does better because it runs inside
+Tailscale itself. More connections made it worse (2: 8 MB/s, 4: 5, 8: 3). What we could change was changed: a file is passed on
+while it is still arriving, instead of after. Two machines on a cable were not measured.
+
+Not done: the first run of folder *sync* between two real machines, still open in the roadmap.
 
 ### 2. The web page
 Pick files, photos or text, choose a device, see what is waiting. Works on phones, tablets and computers, and can be added to
@@ -147,9 +171,5 @@ Built like the music app: by hand on GitHub, installed with a sideloading tool.
 
 ## Open questions
 
-1. **Sending to a web app.** Our own apps are web apps, so step 5 covers them. Other people's sites cannot be reached from
-   outside. The reverse is possible on Android and Windows: our page appears in their Share menu. Is that what was meant?
-2. **Where waiting items are kept, and how much.** Suggested: a data drive with over 100 GB free, 50 GB at most in all, 20 GB a file.
-   Never the system drive, and never a drive that is giving errors.
-3. **The page's name**, which needs a certificate and an entry in the tailnet's names.
-4. **While the main PC is off, nothing can be sent.** Accepted for now. A second machine could take over later.
+1. **The page's name**, which needs a certificate and an entry in the tailnet's names.
+2. **While the main PC is off, nothing can be sent.** Accepted for now. A second machine could take over later.
