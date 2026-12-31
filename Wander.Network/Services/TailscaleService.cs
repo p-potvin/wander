@@ -77,6 +77,9 @@ namespace Wander.Network.Services
             }
         }
 
+        /// <summary>The whole of `tailscale status --json`, or null when Tailscale does not answer.</summary>
+        public virtual Task<string?> StatusJsonAsync(CancellationToken ct = default) => RunTailscaleAsync("status --json", ct);
+
         public virtual async Task<TailscaleIdentity?> WhoIsAsync(string ip, CancellationToken ct = default)
         {
             if (_whoIsCache.TryGetValue(ip, out var cached) && DateTime.UtcNow - cached.CachedAtUtc < WhoIsCacheTtl)
